@@ -1,0 +1,195 @@
+experiment_name: asearcher-1.5b-2gpu
+trial_name: run1
+
+seed: 1
+enable_offload: false
+total_train_epochs: 10
+total_train_steps: null
+tokenizer_path: ${actor.path}
+
+cluster:
+  n_nodes: 1
+  n_gpus_per_node: 2  # ← Modified: 8 -> 2 GPUs
+  fileroot: /mnt/data/areal/experiments
+  name_resolve:
+    type: local  # ← Modified: nfs -> local (no NFS required)
+    local_record_root: /mnt/data/areal/name_resolve
+
+# ← Modified: 1 SGLang inference + 1 FSDP training (was d4+d4)
+allocation_mode: sglang:d1p1t1+fsdp:d1p1t1
+
+scheduler:
+  type: null
+
+rollout:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  max_concurrent_rollouts: 16  # ← Modified: 128 -> 16 (8x reduction)
+  queue_size: null
+  consumer_batch_size: ${train_dataset.batch_size}
+  max_head_offpolicyness: 4
+  enable_rollout_tracing: true
+  scheduling_spec: ${actor.scheduling_spec}
+  fileroot: ${cluster.fileroot}
+  tokenizer_path: ${tokenizer_path}
+  dump_to_file: true
+
+gconfig:
+  n_samples: 8  # ← Modified: 16 -> 8 (reduce memory pressure)
+  min_new_tokens: 0
+  max_new_tokens: 2048  # ← Modified: 1024 -> 2048 (allow longer reasoning)
+  greedy: false
+  temperature: 1.0
+
+actor:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  path: /mnt/data/models/Qwen2.5-1.5B  # ← Modified: use local path
+  init_from_scratch: false
+  disable_dropout: true
+  gradient_checkpointing: true
+  dtype: bfloat16
+  mb_spec:
+    max_tokens_per_mb: 6000  # ← Modified: 8000 -> 6000 (safety margin)
+  pad_to_maximum: true
+  optimizer:
+    type: adam
+    lr: 5e-6
+    weight_decay: 0.01
+    beta1: 0.9
+    beta2: 0.999
+    eps: 1e-8
+    lr_scheduler_type: constant
+    gradient_clipping: 1.0
+    warmup_steps_proportion: 0.001
+  adv_norm:
+    mean_level: batch
+    std_level: batch
+  eps_clip: 0.4
+  temperature: ${gconfig.temperature}
+  reward_scaling: 10.0
+  reward_bias: -0.5
+  kl_ctl: 0.0
+  ppo_n_minibatches: 1
+  recompute_logprob: true
+  use_decoupled_loss: true
+  behav_imp_weight_cap: 5.0
+  reward_norm:
+    mean_level: group
+    std_level: group
+    group_size: ${gconfig.n_samples}
+  log_agent_stats: true
+  log_agent_stats_keys:
+    - num_input_tokens
+    - num_output_tokens
+    - num_llm_gens
+    - num_search_queries
+    - num_success_search_queries
+    - num_failed_search_queries
+    - num_pages
+    - num_success_url_accesses
+    - num_failed_url_accesses
+    - score
+    - judge_q_invalid
+    - format_reward
+  megatron:
+    use_deterministic_algorithms: true
+    recompute_granularity: full
+    recompute_method: uniform
+    recompute_num_layers: 1
+    distribute_saved_activations: null
+    recompute_modules: null
+  scheduling_spec:
+    - task_type: worker
+      port_count: 2
+      gpu: 1
+      cpu: 4
+      mem: 32
+      cmd: python3 -m areal.scheduler.rpc.rpc_server
+      env_vars: {}
+
+ref:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  path: ${actor.path}
+  init_from_scratch: false
+  disable_dropout: true
+  dtype: ${actor.dtype}
+  mb_spec:
+    max_tokens_per_mb: 16384  # ← Modified: 32768 -> 16384 (half)
+  optimizer: null
+  scheduling_strategy:
+    type: colocation
+    target: actor
+  scheduling_spec: ${actor.scheduling_spec}
+
+# SGLang inference engine configuration
+sglang:
+  model_path: ${actor.path}
+  random_seed: ${seed}
+  skip_tokenizer_init: false
+  dtype: ${actor.dtype}
+  max_running_requests: null
+  context_length: 32768
+  mem_fraction_static: 0.85  # ← Modified: 0.9 -> 0.85 (safety margin)
+  attention_backend: flashinfer  # ← Modified: fa3 -> flashinfer (more compatible)
+
+# Dataset configuration
+train_dataset:
+  batch_size: 16  # ← Modified: 128 -> 16 (8x reduction)
+  shuffle: true
+  pin_memory: true
+  type: rl
+  path: /mnt/data/datasets/ASearcher-LRM-35k.jsonl  # ← Modified: use local path
+
+# ← ADDED: Judge engine configuration (missing in original)
+judge_engine:
+  experiment_name: llm-judge
+  trial_name: trial0
+  max_concurrent_rollouts: 8
+  queue_size: null
+  consumer_batch_size: ${train_dataset.batch_size}
+  max_head_offpolicyness: 10000000
+  enable_rollout_tracing: false
+
+# Utilities
+saver:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: 1
+  freq_steps: 10
+  freq_secs: 3600
+
+recover:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: 1
+  freq_steps: null
+  freq_secs: 3600
+
+evaluator:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: null
+  freq_steps: null
+  freq_secs: null
+
+stats_logger:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  wandb:
+    mode: disabled  # Set to 'online' to enable W&B logging
+
+perf_tracer:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  enabled: false
+  session_tracer:
+    enabled: false
+
+max_turns: 32  # Maximum agent reasoning turns per trajectory
